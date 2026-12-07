@@ -4,6 +4,7 @@
 #[macro_use]
 mod i18n;
 mod appicon;
+mod local;
 mod autostart;
 mod fullscreen;
 mod hls;
