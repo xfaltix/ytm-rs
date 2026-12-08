@@ -173,6 +173,8 @@ pub fn init(data_dir: &Path, folder: &str, per_list: bool, file_lyrics: FileLyri
     };
     let mut st = STATE.write().unwrap();
     st.index = index;
+    // Own files are found again by the scan below, and are never rewritten.
+    st.index.retain(|id, _| !id.starts_with("local:"));
     st.relink();
     st.file = file;
     st.folder = if folder.is_empty() { default_folder() } else { PathBuf::from(folder) };
@@ -191,6 +193,7 @@ pub fn init(data_dir: &Path, folder: &str, per_list: bool, file_lyrics: FileLyri
         paths.sort();
         paths.dedup();
         unfragment_all(paths);
+        add_local();
     });
 }
 
@@ -718,6 +721,7 @@ fn add_video(first: &mut Option<String>, videos: &mut Vec<String>, video_id: &st
 /// Every downloaded song whose file is still there, newest first: Library › Downloads.
 /// A song version is listed as the song (its file plays for the music video too).
 pub fn all() -> Vec<Track> {
+    add_local();
     let (entries, since) = {
         let st = STATE.read().unwrap();
         (st.index.iter().map(|(id, e)| (id.clone(), e.clone())).collect::<Vec<_>>(), st.saved.len())
@@ -737,6 +741,34 @@ pub fn all() -> Vec<Track> {
     set_gone(missing, since);
     found.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
     found.into_iter().map(|(_, t)| t).collect()
+}
+
+/// Take on audio files in the download folder (and its subfolders) that the app didn't
+/// download itself. Disk work.
+fn add_local() {
+    let (root, known) = {
+        let st = STATE.read().unwrap();
+        (st.folder.clone(), st.index.values().map(|e| e.path.clone()).collect::<HashSet<_>>())
+    };
+    let mut todo = vec![root];
+    let mut found = Vec::new();
+    while let Some(dir) = todo.pop() {
+        let Ok(entries) = std::fs::read_dir(dir) else { continue };
+        for e in entries.flatten() {
+            let Ok(kind) = e.file_type() else { continue };
+            let path = e.path();
+            if kind.is_dir() {
+                todo.push(path);
+            } else if !known.contains(&path) && path.extension().is_some_and(|x| ["mp3", "m4a", "opus"].iter().any(|k| x.eq_ignore_ascii_case(k))) {
+                found.push(path);
+            }
+        }
+    }
+    let mut st = STATE.write().unwrap();
+    for path in found {
+        let id = format!("local:{}", path.display());
+        st.index.insert(id, Entry { path, duration_ms: 0, loudness_db: None, stands_for: None, videos: Vec::new(), song: None, track: None, list: None });
+    }
 }
 
 /// How many songs have been saved this session. Read before `all`: `saved_since` from
@@ -894,6 +926,9 @@ pub fn saved_lyrics(video_id: &str) -> Option<LyricsSet> {
 /// other players) up to date. Nothing for a song that isn't downloaded, or lyrics that
 /// are empty.
 pub fn save_lyrics(video_id: &str, set: &LyricsSet) {
+    if video_id.starts_with("local:") {
+        return;
+    }
     let (Some(audio), Some(file)) = (path(video_id), lyrics_file(video_id)) else { return };
     if set.sources.is_empty() {
         return;
@@ -908,6 +943,10 @@ pub fn save_lyrics(video_id: &str, set: &LyricsSet) {
 
 /// Bring a downloaded song's lyrics tag in line with its saved lyrics.
 fn retag(video_id: &str) {
+    // Own files keep their tags.
+    if video_id.starts_with("local:") {
+        return;
+    }
     if let (Some(audio), Some(set)) = (path(video_id), saved_lyrics(video_id)) {
         tag_lyrics(&audio, video_id, &set);
     }
@@ -1081,6 +1120,8 @@ pub fn save(t: &Track, audio: &[u8], duration_ms: u64, loudness_db: Option<f32>,
 /// Take a downloaded song off disk: its file, its lyrics, and its place in the index.
 /// `None`: it wasn't downloaded (or was already deleted), so there was nothing to do.
 pub fn delete(video_id: &str) -> anyhow::Result<Option<PathBuf>> {
+    // Never delete a file the app didn't download.
+    anyhow::ensure!(!video_id.starts_with("local:"), "own files are not deleted");
     let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
     let (path, shared) = {
         let st = STATE.read().unwrap();
