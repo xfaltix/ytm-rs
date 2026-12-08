@@ -1,7 +1,7 @@
 //! Songs saved to disk: the audio as YouTube serves it, at the best quality the account
 //! gets, tagged with title, artists, album and cover, in the downloads folder. AAC in an
 //! .m4a, or Opus in an .opus (Ogg) as the setting says. A downloaded song plays from its
-//! file, so it works offline.
+//! file, so it works offline. Also now MP3 is working!
 //!
 //! `downloads.json` in the data dir maps video ids to their files; a file that was
 //! moved or deleted just stops counting as downloaded. A downloaded song's lyrics are
