@@ -140,6 +140,7 @@ pub struct Shared {
     /// A podcast feed's file (`Media::Feed`): MP3 mostly, which seeks by estimate,
     /// since an exact seek in MP3 reads every frame before the spot.
     pub feed: bool,
+    pub mp3: bool,
     /// HLS: each segment's start (s). Its blocks are the segments.
     pub segments: Option<Arc<[f64]>>,
     /// Flips to true once the download task has stopped (complete, failed or cancelled).
@@ -159,23 +160,23 @@ impl Shared {
     /// A buffer for `total` bytes. `head_only` (a prefetch) fetches just the start until
     /// a reader opens it.
     pub fn new(total: u64, duration_ms: u64, loudness_db: Option<f32>, opus: bool, head_only: bool) -> Arc<Self> {
-        Self::build(block_count(total), total, total > WINDOWED_FROM, duration_ms, loudness_db, opus, false, None, head_only)
+        Self::build(block_count(total), total, total > WINDOWED_FROM, duration_ms, loudness_db, opus, false, false, None, head_only)
     }
 
     /// A buffer for a podcast feed's file of `total` bytes.
     pub fn feed(total: u64, duration_ms: u64, head_only: bool) -> Arc<Self> {
-        Self::build(block_count(total), total, total > WINDOWED_FROM, duration_ms, None, false, true, None, head_only)
+        Self::build(block_count(total), total, total > WINDOWED_FROM, duration_ms, None, false, true, false, None, head_only)
     }
 
     /// A buffer for an HLS stream's segments, starting at `starts` (s).
     pub fn segmented(starts: Vec<f64>, duration_ms: u64, loudness_db: Option<f32>, head_only: bool) -> Arc<Self> {
         // About as many segments (~7 s) as a windowed file has blocks (~8 s at 256 kbps).
         let windowed = starts.len() as u64 > WINDOWED_FROM / BLOCK;
-        Self::build(starts.len(), 0, windowed, duration_ms, loudness_db, false, false, Some(starts.into()), head_only)
+        Self::build(starts.len(), 0, windowed, duration_ms, loudness_db, false, false, false, Some(starts.into()), head_only)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn build(n: usize, total: u64, windowed: bool, duration_ms: u64, loudness_db: Option<f32>, opus: bool, feed: bool, segments: Option<Arc<[f64]>>, head_only: bool) -> Arc<Self> {
+    fn build(n: usize, total: u64, windowed: bool, duration_ms: u64, loudness_db: Option<f32>, opus: bool, feed: bool, mp3: bool, segments: Option<Arc<[f64]>>, head_only: bool) -> Arc<Self> {
         let limit = if head_only { HEAD_BLOCKS.min(n) } else { n };
         LIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Arc::new(Self {
@@ -200,6 +201,7 @@ impl Shared {
             loudness_db,
             opus,
             feed,
+            mp3,
             segments,
             done: tokio::sync::watch::Sender::new(false),
             changed: tokio::sync::Notify::new(),
@@ -211,11 +213,15 @@ impl Shared {
 
     /// A buffer that already holds the whole file (a downloaded song).
     pub fn from_bytes(data: Vec<u8>, duration_ms: u64, loudness_db: Option<f32>) -> Arc<Self> {
+        let mp3_at = mp3_start(&data);
+        let data = match mp3_at {
+            Some(at) => Bytes::from(data).slice(at..),
+            None => Bytes::from(data),
+        };
         let total = data.len() as u64;
-        let data = Bytes::from(data);
         // A saved song is AAC in an .m4a, or Opus: an .opus (Ogg), or WebM as YouTube sent it.
-        let opus = data.starts_with(b"OggS") || data.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]);
-        let shared = Self::new(total, duration_ms, loudness_db, opus, false);
+        let opus = mp3_at.is_none() && (data.starts_with(b"OggS") || data.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]));
+        let shared = Self::build(block_count(total), total, total > WINDOWED_FROM, duration_ms, loudness_db, opus, false, mp3_at.is_some(), None, false);
         let n = shared.inner.lock().unwrap().blocks.len();
         let blocks: Vec<Option<Bytes>> = (0..n).map(|i| Some(data.slice(block_start(i) as usize..block_start(i + 1).min(total) as usize))).collect();
         {
@@ -866,6 +872,7 @@ pub fn decoder(shared: Arc<Shared>, seekable: bool) -> anyhow::Result<TrackDecod
         return Ok(TrackDecoder::Opus(Box::new(crate::opus::OpusSource::new(StreamReader::new(shared), size, duration_ms)?)));
     }
     let feed = shared.feed;
+    let mp3 = shared.mp3;
     // A feed's file is probed for what it is: MP3, or AAC in an MP4 whose index may
     // follow the audio (only a seekable reader gets to it). Without a VBR header, an
     // MP3's length is guessed from its first frames, and gapless trimming would cut
@@ -875,11 +882,77 @@ pub fn decoder(shared: Arc<Shared>, seekable: bool) -> anyhow::Result<TrackDecod
     // AAC priming silence and ~5-20 ms of trailing padding on YouTube's fragmented MP4s
     // (itag 140/141, including uploads and downloads). Read `elst` from `moov` so `Mp4Trim`
     // trims both ends to exact sample boundaries.
-    let elst = if feed { None } else { reader.block_at(0).ok().and_then(|b| parse_mp4_elst(&b)) };
+    let elst = if feed || mp3 { None } else { reader.block_at(0).ok().and_then(|b| parse_mp4_elst(&b)) };
     let builder = rodio::Decoder::builder().with_data(reader).with_byte_len(size).with_seekable(seekable || feed);
-    let builder = if feed { builder.with_coarse_seek(true).with_gapless(false) } else { builder.with_mime_type("audio/mp4").with_hint("m4a") };
+    let builder = if feed {
+        builder.with_coarse_seek(true).with_gapless(false)
+    } else if mp3 {
+        builder.with_mime_type("audio/mpeg").with_hint("mp3").with_gapless(false)
+    } else { builder.with_mime_type("audio/mp4").with_hint("m4a") };
     let dec = builder.build()?;
     Ok(TrackDecoder::Aac(Mp4Trim::new(dec, elst)))
+}
+
+fn mp3_frame_len(h: &[u8]) -> Option<usize> {
+    if h.len() < 4 || h[0] != 0xFF || h[1] & 0xE0 != 0xE0 {
+        return None;
+    }
+    let version = (h[1] >> 3) & 3;
+    let layer = (h[1] >> 1) & 3;
+    let bitrate = (h[2] >> 4) as usize;
+    let rate = ((h[2] >> 2) & 3) as usize;
+    let pad = ((h[2] >> 1) & 1) as usize;
+    if version == 1 || layer == 0 || bitrate == 0 || bitrate == 15 || rate == 3 {
+        return None;
+    }
+    const V1_L1: [usize; 15] = [0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448];
+    const V1_L2: [usize; 15] = [0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384];
+    const V1_L3: [usize; 15] = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
+    const V2_L1: [usize; 15] = [0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256];
+    const V2_L23: [usize; 15] = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
+    let v1 = version == 3;
+    let table = match (v1, layer) {
+        (true, 3) => &V1_L1,
+        (true, 2) => &V1_L2,
+        (true, _) => &V1_L3,
+        (false, 3) => &V2_L1,
+        (false, _) => &V2_L23,
+    };
+    let bps = table[bitrate] * 1000;
+    let hz = [44100, 48000, 32000][rate] >> match version {
+        3 => 0,
+        2 => 1,
+        _ => 2,
+    };
+    Some(match layer {
+        3 => (12 * bps / hz + pad) * 4,
+        1 if !v1 => 72 * bps / hz + pad,
+        _ => 144 * bps / hz + pad,
+    })
+}
+
+fn mp3_frame_at(data: &[u8], at: usize) -> bool {
+    let Some(len) = data.get(at..).and_then(mp3_frame_len) else { return false };
+    let next = at + len;
+    next + 4 > data.len() || mp3_frame_len(&data[next..]).is_some()
+}
+
+fn mp3_start(data: &[u8]) -> Option<usize> {
+    let mut at = 0;
+    while data.len() >= at + 10 && &data[at..at + 3] == b"ID3" {
+        let size = &data[at + 6..at + 10];
+        if size.iter().any(|b| b & 0x80 != 0) {
+            break;
+        }
+        let size = size.iter().fold(0usize, |n, b| n << 7 | *b as usize);
+        let footer = if data[at + 5] & 0x10 != 0 { 10 } else { 0 };
+        at += 10 + size + footer;
+    }
+    if at == 0 {
+        return mp3_frame_at(data, 0).then_some(0);
+    }
+    let scan = |from: usize| (from..data.len().saturating_sub(4).min(from + (1 << 20))).find(|&i| mp3_frame_at(data, i));
+    scan(at.min(data.len())).or_else(|| scan(10)).or(Some(at.min(data.len())))
 }
 
 /// Gapless trim points from an MP4 `moov` atom's `elst` edit list.
@@ -1468,7 +1541,7 @@ mod tests {
 
     #[tokio::test]
     async fn windowed_download_keeps_workers_until_last_reader_leaves() {
-        let shared = super::Shared::build(1, 1, true, 0, None, false, false, None, false);
+        let shared = super::Shared::build(1, 1, true, 0, None, false, false, false, None, false);
         let reader = super::StreamReader::new(shared.clone());
         shared.put(0, bytes::Bytes::from_static(b"x"));
         // Fetching every block once signals finished, but seeks may need evicted blocks again.
