@@ -764,11 +764,20 @@ fn add_local() {
             }
         }
     }
+    let found: Vec<(PathBuf, u64)> = found.into_iter().map(|p| {
+        let ms = local_duration_ms(&p);
+        (p, ms)
+    }).collect();
     let mut st = STATE.write().unwrap();
-    for path in found {
+    for (path, duration_ms) in found {
         let id = format!("local:{}", path.display());
-        st.index.insert(id, Entry { path, duration_ms: 0, loudness_db: None, stands_for: None, videos: Vec::new(), song: None, track: None, list: None });
+        st.index.insert(id, Entry { path, duration_ms, loudness_db: None, stands_for: None, videos: Vec::new(), song: None, track: None, list: None });
     }
+}
+
+fn local_duration_ms(path: &Path) -> u64 {
+    use lofty::prelude::*;
+    lofty::read_from_path(path).map(|f| f.properties().duration().as_millis() as u64).unwrap_or(0)
 }
 
 /// How many songs have been saved this session. Read before `all`: `saved_since` from
@@ -865,6 +874,22 @@ fn read_tags(path: &Path) -> anyhow::Result<FileTags> {
             explicit: tag.get(ADVISORY) == Some("1"),
             cover: front.or(tag.pictures().first()).map(|(p, _)| p.data().to_vec()),
             lyrics: text(LYRICS),
+        });
+    }
+    if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("m4a")) {
+        use lofty::prelude::*;
+        let file = lofty::read_from_path(path)?;
+        let tag = file.primary_tag().or_else(|| file.first_tag()).ok_or_else(|| anyhow::anyhow!("no tags"))?;
+        let text = |k: ItemKey| tag.get_string(k).map(str::to_owned).filter(|s| !s.trim().is_empty());
+        let front = tag.pictures().iter().find(|p| p.pic_type() == lofty::picture::PictureType::CoverFront);
+        return Ok(FileTags {
+            title: text(ItemKey::TrackTitle),
+            artists: tag.get_strings(ItemKey::TrackArtist).map(str::to_owned).filter(|s| !s.trim().is_empty()).collect(),
+            album: text(ItemKey::AlbumTitle),
+            track_nr: tag.track().and_then(|n| u16::try_from(n).ok()),
+            explicit: false,
+            cover: front.or(tag.pictures().first()).map(|p| p.data().to_vec()),
+            lyrics: text(ItemKey::UnsyncLyrics).or_else(|| text(ItemKey::Lyrics)),
         });
     }
     let tag = mp4ameta::Tag::read_from_path(path)?;
